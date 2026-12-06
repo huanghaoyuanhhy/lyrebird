@@ -29,8 +29,8 @@ func unsupportedErrf(format string, args ...any) *translate.Error {
 	return &translate.Error{Type: errUnsupported, Status: 400, Reason: fmt.Sprintf(format, args...)}
 }
 
-// maxResultWindow caps OFFSET+LIMIT, parity with the ES front: the store
-// sorts client-side within one window, so both protocols draw the same line.
+// maxResultWindow caps OFFSET+LIMIT, parity with the ES front and within
+// Milvus's bounded query pagination window.
 const maxResultWindow = 10000
 
 // Select is one parsed SELECT statement. It is the collection-name carrier
@@ -192,7 +192,7 @@ func (s *Select) Plan(schema translate.Schema) (*translate.Plan, error) {
 		schema = translate.MapSchema{}
 	}
 	if s.offset+s.limit > maxResultWindow {
-		return nil, illegalErrf("result window too large: OFFSET %d + LIMIT %d must not exceed %d (the store sorts client-side within one window)", s.offset, s.limit, maxResultWindow)
+		return nil, illegalErrf("result window too large: OFFSET %d + LIMIT %d must not exceed %d", s.offset, s.limit, maxResultWindow)
 	}
 
 	plan := &translate.Plan{

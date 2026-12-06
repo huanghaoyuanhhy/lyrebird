@@ -203,7 +203,7 @@ func parseSort(raw json.RawMessage) ([]translate.SortClause, error) {
 			if err := json.Unmarshal(item, &field); err != nil {
 				return nil, parseErrf("[sort] invalid field name")
 			}
-			clause, keep, err := sortClause(field, "asc")
+			clause, keep, err := sortClause(field, "asc", translate.NullsLast)
 			if err != nil {
 				return nil, err
 			}
@@ -235,6 +235,7 @@ func parseSortObject(item json.RawMessage) (translate.SortClause, bool, error) {
 	}
 	for field, spec := range obj {
 		order := "asc"
+		nulls := translate.NullsLast // ES default: missing values sort last in both directions
 		spec = bytes.TrimSpace(spec)
 		switch {
 		case spec[0] == '"':
@@ -253,12 +254,17 @@ func parseSortObject(item json.RawMessage) (translate.SortClause, bool, error) {
 						return translate.SortClause{}, false, parseErrf(`[sort] order must be "asc" or "desc"`)
 					}
 				case "missing":
-					// _last is the ES default for both directions; anything
-					// else needs null-aware sorting, deferred to the store.
 					var missing string
-					_ = json.Unmarshal(v, &missing)
-					if missing != "_last" {
-						return translate.SortClause{}, false, unsupportedErrf("[sort] missing=%s is not supported (null-aware ordering)", missing)
+					if err := json.Unmarshal(v, &missing); err != nil {
+						return translate.SortClause{}, false, unsupportedErrf("[sort] missing=%s is not supported: only \"_first\" and \"_last\"", bytes.TrimSpace(v))
+					}
+					switch missing {
+					case "_last":
+						nulls = translate.NullsLast
+					case "_first":
+						nulls = translate.NullsFirst
+					default:
+						return translate.SortClause{}, false, unsupportedErrf("[sort] missing=%s is not supported: only \"_first\" and \"_last\"", missing)
 					}
 				case "_name":
 				default:
@@ -268,12 +274,12 @@ func parseSortObject(item json.RawMessage) (translate.SortClause, bool, error) {
 		default:
 			return translate.SortClause{}, false, parseErrf("[sort] value for [%s] must be \"asc\"/\"desc\" or an options object", field)
 		}
-		return sortClause(field, order)
+		return sortClause(field, order, nulls)
 	}
 	panic("unreachable: single-key map")
 }
 
-func sortClause(field, order string) (translate.SortClause, bool, error) {
+func sortClause(field, order string, nulls translate.NullsOrder) (translate.SortClause, bool, error) {
 	switch field {
 	case "_score":
 		return translate.SortClause{}, false, nil
@@ -285,7 +291,7 @@ func sortClause(field, order string) (translate.SortClause, bool, error) {
 	if order != "asc" && order != "desc" {
 		return translate.SortClause{}, false, parseErrf(`[sort] order must be "asc" or "desc", got %q`, order)
 	}
-	return translate.SortClause{Field: field, Desc: order == "desc"}, true, nil
+	return translate.SortClause{Field: field, Desc: order == "desc", Nulls: nulls}, true, nil
 }
 
 func parseSource(raw json.RawMessage) (translate.SourceFilter, error) {

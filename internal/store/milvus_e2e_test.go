@@ -95,7 +95,7 @@ func TestMilvusExecutorE2E(t *testing.T) {
 		}
 	})
 
-	t.Run("sort orders globally through the pk cursor", func(t *testing.T) {
+	t.Run("sort pushes down via Milvus 3.0 order_by_fields", func(t *testing.T) {
 		plan := &translate.Plan{
 			Sort:   []translate.SortClause{{Field: "price", Desc: true}},
 			Offset: 1,
@@ -104,7 +104,7 @@ func TestMilvusExecutorE2E(t *testing.T) {
 		}
 		res := mustSearch(t, ctx, exec, plan)
 		if res.Total != 5 {
-			t.Errorf("total=%d, want 5 (sort scans all matches)", res.Total)
+			t.Errorf("total=%d, want 5", res.Total)
 		}
 		prices := []float64{}
 		for _, h := range res.Hits {
@@ -117,6 +117,41 @@ func TestMilvusExecutorE2E(t *testing.T) {
 		// fixture prices desc: 30, 20, 15, 10.5, 5 → window [1,3) is 20, 15
 		if len(prices) != 2 || prices[0] != 20 || prices[1] != 15 {
 			t.Errorf("window prices = %v, want [20 15]", prices)
+		}
+	})
+
+	t.Run("sort on a field omitted from _source projection", func(t *testing.T) {
+		plan := &translate.Plan{
+			Sort:   []translate.SortClause{{Field: "price", Desc: true}},
+			Limit:  2,
+			Source: translate.SourceFilter{FetchSource: true, Includes: []string{"name"}},
+		}
+		res := mustSearch(t, ctx, exec, plan)
+		if len(res.Hits) != 2 || res.Hits[0].Source["name"] != "delta" || res.Hits[1].Source["name"] != "bravo" {
+			t.Fatalf("hits = %v, want [delta bravo]", res.Hits)
+		}
+		if _, leaked := res.Hits[0].Source["price"]; leaked {
+			t.Errorf("sort field price leaked into _source: %v", res.Hits[0].Source)
+		}
+	})
+
+	t.Run("nullable sort honors nulls_last and default nulls_first on desc", func(t *testing.T) {
+		// note is null on ids 2 and 5; non-null notes are alpha/charlie/delta.
+		pgRes := mustSearch(t, ctx, exec, &translate.Plan{
+			Sort:   []translate.SortClause{{Field: "note", Desc: true}, {Field: "id"}},
+			Limit:  5,
+			Source: fetchSource(),
+		})
+		if got := hitIDs(pgRes); len(got) != 5 || got[0] != "2" || got[1] != "5" || got[2] != "4" {
+			t.Errorf("desc default (PG nulls_first) ids = %v, want [2 5 4 3 1]", got)
+		}
+		esRes := mustSearch(t, ctx, exec, &translate.Plan{
+			Sort:   []translate.SortClause{{Field: "note", Desc: true, Nulls: translate.NullsLast}, {Field: "id"}},
+			Limit:  5,
+			Source: fetchSource(),
+		})
+		if got := hitIDs(esRes); len(got) != 5 || got[0] != "4" || got[3] != "2" || got[4] != "5" {
+			t.Errorf("desc nulls_last (ES missing:_last) ids = %v, want [4 3 1 2 5]", got)
 		}
 	})
 

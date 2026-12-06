@@ -18,8 +18,12 @@
 3. **Full-text search:** ES `match` → Milvus 2.5+ BM25 (sparse full-text) is the right
    answer; `LIKE` is only a fallback. Note BM25 requires declaring an analyzer at collection
    creation time, which affects Phase 3's DDL translation.
-4. **ORDER BY / deep pagination:** Milvus 3.x support surface for scalar ORDER BY TBD;
-   ES `search_after` / PG `LIMIT/OFFSET` map to the query iterator first.
+4. ~~**ORDER BY / deep pagination:** Milvus 3.x support surface for scalar ORDER BY TBD;
+   ES `search_after` / PG `LIMIT/OFFSET` map to the query iterator first.~~
+   **Settled (Milvus 3.0+ only):** scalar `ORDER BY` / ES `sort` push down directly to
+   Milvus 3.0's native `WithOrderByFields` (`order_by_fields`). No client-side full scan
+   or in-gateway sorting; older Milvus 2.x clusters without `order_by_fields` are not
+   supported.
 5. **Aggregations / joins:** fail fast; error messages state the equivalent query or an
    explicit unsupported notice. No emulation for now.
 6. **Schema catalog storage:** local JSON config / Milvus database properties / live
@@ -482,3 +486,25 @@ DDL remains a separate later slice).
   scripts, DDL (create index/mapping), array/sparse write encodings,
   upsert-by-ES-of-partial-doc (the ES index API stays whole-row put, as
   ES defines it).
+
+## Settled — scalar ORDER BY pushed down to Milvus 3.0 (no gateway-side sort)
+
+lyrebird targets **Milvus 3.0+** only and never pulls collection rows into
+the gateway to sort them. The 2.6-era `scanAll` primary-key cursor +
+`sort.SliceStable` + `window` fallback has been removed completely:
+
+- **Pushdown**: `internal/store` validates sort fields against the live
+  collection schema (preventing unknown/non-scalar fields and `:` / `,`
+  smuggling) and renders Milvus 3.0 `WithOrderByFields` specs
+  (`"field:asc"`, `"field:desc"`, with optional `:nulls_first` / `:nulls_last`)
+  on the single bounded `Query` call alongside `WithOffset` and `WithLimit`.
+- **Null ordering parity**: Milvus 3.0's default null order follows PostgreSQL
+  (`ASC → NULLS LAST`, `DESC → NULLS FIRST`), so PG emits `NullsDefault`
+  (no suffix). ES emits `NullsLast` by default (`missing: "_last"`) and maps
+  `missing: "_first"` to `NullsFirst`; custom missing values stay
+  `unsupported_exception`.
+- **Projection & counts**: Milvus 3.0 sorts server-side without requiring
+  sort fields in `output_fields`, so `buildProjection` fetches only `_source`
+  + primary key. `totalMatches` uses the underfilled-page shortcut only when
+  `len(rows) > 0 || offset == 0` (overshooting past the end falls through to
+  `count(*)`).

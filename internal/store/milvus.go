@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,21 +116,18 @@ func (s collectionSchema) Fields() []string {
 	return append([]string{}, s.names...)
 }
 
-// Search implements Executor. Execution shape per plan:
+// Search implements Executor. Execution shape per plan (Milvus 3.0+):
 //
 //   - NoMatch: guaranteed empty, nothing is sent to Milvus.
 //   - Plan.Search != nil: the ANN path — one Milvus search() with the query
 //     vector, the filter riding along, limit+offset as topk window. Rows
 //     come back nearest-first, the ordering every distance operator promises.
 //   - Limit == 0 (ES size:0): count only — Milvus rejects limit 0.
-//   - No sort: one query with offset+limit; the underfilled-window check
-//     (fewer rows than the limit came back) makes the total exact without
-//     a second roundtrip.
-//   - With sort: Milvus (2.6-compatible servers) has no query-side ORDER BY
-//     (verified 2026-09-14, docs/design.md), so all matches are streamed via
-//     a primary-key cursor and sorted client-side. Rows are ordered by the
-//     cursor between batches, which sort.SliceStable turns into a
-//     deterministic tie-break.
+//   - Scalar query (sorted or unsorted): one query() with offset, limit, and
+//     (when Plan.Sort is non-empty) Milvus 3.0's native order_by_fields. The
+//     gateway never scans or sorts rows client-side. An underfilled page
+//     (fewer rows than limit, without overshooting past the end) makes the
+//     total exact without a second roundtrip; otherwise count(*) resolves it.
 func (e *MilvusExecutor) Search(ctx context.Context, collection string, plan *translate.Plan) (*SearchResult, error) {
 	if plan.NoMatch {
 		return &SearchResult{}, nil
@@ -150,7 +146,11 @@ func (e *MilvusExecutor) Search(ctx context.Context, collection string, plan *tr
 		return nil, fmt.Errorf("collection %q has no primary key field", collection)
 	}
 
-	proj, err := buildProjection(fields, functionOutputFields(coll.Schema), plan.Source, plan.Sort)
+	proj, err := buildProjection(fields, functionOutputFields(coll.Schema), plan.Source)
+	if err != nil {
+		return nil, err
+	}
+	orderBy, err := buildOrderBy(fields, plan.Sort)
 	if err != nil {
 		return nil, err
 	}
@@ -162,16 +162,8 @@ func (e *MilvusExecutor) Search(ctx context.Context, collection string, plan *tr
 	}
 
 	var rows []row
-	switch {
-	case plan.Limit == 0:
-		// count-only search: skip the page fetch entirely
-	case len(plan.Sort) == 0:
-		rows, err = e.queryPage(ctx, collection, expr, proj.fetch, pk.Name, plan.Offset, plan.Limit)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		rows, err = e.scanAll(ctx, collection, expr, proj.fetch, pk, plan.Sort)
+	if plan.Limit > 0 {
+		rows, err = e.queryPage(ctx, collection, expr, proj.fetch, orderBy, plan.Offset, plan.Limit)
 		if err != nil {
 			return nil, err
 		}
@@ -180,15 +172,6 @@ func (e *MilvusExecutor) Search(ctx context.Context, collection string, plan *tr
 	total, err := e.totalMatches(ctx, collection, expr, rows, plan)
 	if err != nil {
 		return nil, err
-	}
-
-	if len(plan.Sort) > 0 {
-		sort.SliceStable(rows, func(i, j int) bool {
-			return compareRows(rows[i], rows[j], plan.Sort) < 0
-		})
-		// the sorted scan fetched from offset 0; every other path had the
-		// server page with offset+limit already
-		rows = window(rows, plan.Offset, plan.Limit)
 	}
 
 	hits := make([]Hit, len(rows))
@@ -227,7 +210,7 @@ func (e *MilvusExecutor) vectorSearch(ctx context.Context, collection string, pl
 	if pk == nil {
 		return nil, fmt.Errorf("collection %q has no primary key field", collection)
 	}
-	proj, err := buildProjection(fields, functionOutputFields(coll.Schema), plan.Source, nil)
+	proj, err := buildProjection(fields, functionOutputFields(coll.Schema), plan.Source)
 	if err != nil {
 		return nil, err
 	}
@@ -292,88 +275,42 @@ func (r row) project(keep []string) map[string]any {
 	return out
 }
 
-// totalMatches resolves hits.total without guessing: the full-scan and
-// underfilled-window cases already know the exact count, everything else
-// asks Milvus with a count(*) query.
+// totalMatches resolves hits.total without guessing: an underfilled page
+// already knows the exact count (unless offset was past the end, where an
+// empty page cannot tell how many rows preceded it); everything else asks
+// Milvus with a count(*) query.
 func (e *MilvusExecutor) totalMatches(ctx context.Context, collection, expr string, rows []row, plan *translate.Plan) (int64, error) {
-	switch {
-	case len(plan.Sort) > 0:
-		return int64(len(rows)), nil // the scan saw every match
-	case plan.Limit == 0:
-		// fall through to count(*)
-	case int64(len(rows)) < int64(plan.Limit):
-		// the page came back underfilled, so offset+len is the exact total
-		return int64(plan.Offset) + int64(len(rows)), nil
-	default:
-		// fall through to count(*)
+	if plan.Limit > 0 && int64(len(rows)) < int64(plan.Limit) {
+		if len(rows) > 0 || plan.Offset == 0 {
+			return int64(plan.Offset) + int64(len(rows)), nil
+		}
 	}
 	return e.count(ctx, collection, expr)
 }
 
-// queryPage fetches one window of matches.
-func (e *MilvusExecutor) queryPage(ctx context.Context, collection, expr string, outputFields []string, pkField string, offset, limit int) ([]row, error) {
+// buildQueryOption constructs the Milvus 3.0 QueryOption for one page fetch,
+// pushing scalar sorting down to server-side order_by_fields when present.
+func buildQueryOption(collection, expr string, outputFields, orderBy []string, offset, limit int) milvusclient.QueryOption {
 	opt := milvusclient.NewQueryOption(collection).
 		WithFilter(expr).
 		WithOutputFields(outputFields...).
 		WithOffset(offset).
 		WithLimit(limit).
 		WithConsistencyLevel(entity.ClStrong) // read-your-writes, see above
+	if len(orderBy) > 0 {
+		opt = opt.WithOrderByFields(orderBy...)
+	}
+	return opt
+}
+
+// queryPage fetches one window of matches.
+func (e *MilvusExecutor) queryPage(ctx context.Context, collection, expr string, outputFields, orderBy []string, offset, limit int) ([]row, error) {
+	opt := buildQueryOption(collection, expr, outputFields, orderBy, offset, limit)
 	rs, err := e.queryOpt(ctx, collection, opt)
 	if err != nil {
 		return nil, err
 	}
 	return rowsOf(rs, outputFields), nil
-}
-
-// scanBatchSize is how many entities one cursor step of scanAll pulls.
-const scanBatchSize = 1000
-
-// scanAll streams every match through a primary-key cursor: each step asks
-// for the next batchSize entities after the last-seen PK. The SDK's own
-// QueryIterator composes the same cursor but uses server-side iterator
-// parameters that Zilliz Cloud 2.6-compatible servers reject (verified
-// 2026-09-14), so lyrebird drives plain queries instead.
-func (e *MilvusExecutor) scanAll(ctx context.Context, collection, expr string, outputFields []string, pk *entity.Field, sorts []translate.SortClause) ([]row, error) {
-	var all []row
-	for {
-		step := expr
-		if len(all) > 0 {
-			last := all[len(all)-1][pk.Name]
-			if last == nil {
-				return nil, fmt.Errorf("cannot page past a null primary key in %q", collection)
-			}
-			// The cursor reuses Render so PK quoting/escaping has one home
-			// (translate), not a second string builder here.
-			cursor, err := translate.Render(translate.Compare{
-				Op: translate.Gt, Field: pk.Name, Value: scalarValue(last),
-			})
-			if err != nil {
-				return nil, err
-			}
-			step = joinAnd(expr, cursor)
-		}
-
-		batch, err := e.queryPage(ctx, collection, step, outputFields, pk.Name, 0, scanBatchSize)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, batch...)
-		if len(batch) < scanBatchSize {
-			return all, nil
-		}
-	}
-}
-
-// joinAnd merges the filter and the cursor into one expression.
-func joinAnd(a, b string) string {
-	switch {
-	case a == "":
-		return b
-	case b == "":
-		return a
-	default:
-		return "(" + a + ") and (" + b + ")"
-	}
 }
 
 // count runs the count(*) aggregation, which Milvus only accepts without
@@ -501,8 +438,7 @@ func translateFieldType(f *entity.Field) translate.FieldType {
 
 // projection is the two-sided field list a search needs: fetch goes to
 // Milvus output_fields, source names what lands in Hit.Source (the future
-// ES _source). Fetch is always a superset of source — sort keys must come
-// back even when they are not part of the projection.
+// ES _source). Fetch is always source plus the primary key (needed for _id).
 type projection struct {
 	fetch  []string
 	source []string
@@ -523,15 +459,13 @@ func functionOutputFields(schema *entity.Schema) []string {
 // schema. Includes that name unknown fields are dropped silently, the way ES
 // returns an empty _source rather than an error; patterns are limited to the
 // exact / "prefix.*" forms the translator already accepts.
-func buildProjection(fields []*entity.Field, funcOutputs []string, src translate.SourceFilter, sorts []translate.SortClause) (projection, error) {
+func buildProjection(fields []*entity.Field, funcOutputs []string, src translate.SourceFilter) (projection, error) {
 	names := make([]string, 0, len(fields))
-	sortable := make(map[string]bool, len(fields))
 	for _, f := range fields {
 		if isFunctionOutput(f.Name, funcOutputs) {
 			continue // not part of any default projection
 		}
 		names = append(names, f.Name)
-		sortable[f.Name] = isSortableType(f)
 	}
 
 	source, err := resolveSourceFields(names, src)
@@ -540,15 +474,39 @@ func buildProjection(fields []*entity.Field, funcOutputs []string, src translate
 	}
 
 	fetch := append([]string{}, source...)
-	for _, c := range sorts {
-		if !sortable[c.Field] {
-			return projection{}, fmt.Errorf("cannot sort on field [%s]: not a sortable scalar field of this collection", c.Field)
-		}
-		fetch = appendUnique(fetch, c.Field)
-	}
 	fetch = appendUnique(fetch, primaryKey(fields).Name)
 
 	return projection{fetch: fetch, source: source}, nil
+}
+
+// buildOrderBy validates the plan's sort clauses against the collection schema
+// and renders Milvus 3.0 order_by_fields specs ("field:dir[:nulls]"). Checking
+// against the live schema guarantees no unknown or non-sortable field (and no
+// separator smuggling via ':' or ',') reaches the query parameter.
+func buildOrderBy(fields []*entity.Field, sorts []translate.SortClause) ([]string, error) {
+	if len(sorts) == 0 {
+		return nil, nil
+	}
+	sortable := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		sortable[f.Name] = isSortableType(f)
+	}
+	specs := make([]string, len(sorts))
+	for i, c := range sorts {
+		if !sortable[c.Field] {
+			return nil, fmt.Errorf("cannot sort on field [%s]: not a sortable scalar field of this collection", c.Field)
+		}
+		dir := "asc"
+		if c.Desc {
+			dir = "desc"
+		}
+		spec := c.Field + ":" + dir
+		if c.Nulls != translate.NullsDefault {
+			spec += ":" + string(c.Nulls)
+		}
+		specs[i] = spec
+	}
+	return specs, nil
 }
 
 // resolveSourceFields applies FetchSource plus include/exclude patterns to
@@ -721,115 +679,4 @@ func hitID(r row, pk *entity.Field) (string, error) {
 	default:
 		return fmt.Sprintf("%v", x), nil
 	}
-}
-
-// scalarValue re-wraps a fetched cell as a translate.Value so the PK cursor
-// can ride Render's quoting and validation.
-func scalarValue(v any) translate.Value {
-	switch x := v.(type) {
-	case string:
-		return translate.StringValue(x)
-	case int64:
-		return translate.IntValue(x)
-	case float64:
-		return translate.FloatValue(x)
-	case bool:
-		return translate.BoolValue(x)
-	default:
-		return translate.StringValue(fmt.Sprintf("%v", x))
-	}
-}
-
-// window applies ES from/size to fetched rows.
-func window(rows []row, offset, limit int) []row {
-	if limit <= 0 {
-		return nil
-	}
-	if offset >= len(rows) {
-		return nil
-	}
-	end := offset + limit
-	if end > len(rows) {
-		end = len(rows)
-	}
-	return rows[offset:end]
-}
-
-// compareRows orders two rows by the plan's sort clauses: first clause that
-// differs wins; ties fall through to the next clause (and keep fetch order).
-// Missing values sort last regardless of direction — the ES missing:_last
-// default the translator assumes.
-func compareRows(a, b row, sorts []translate.SortClause) int {
-	for _, c := range sorts {
-		av, bv := a[c.Field], b[c.Field]
-		switch {
-		case av == nil && bv == nil:
-			continue
-		case av == nil:
-			return 1
-		case bv == nil:
-			return -1
-		}
-		cmp := compareScalar(av, bv)
-		if c.Desc {
-			cmp = -cmp
-		}
-		if cmp != 0 {
-			return cmp
-		}
-	}
-	return 0
-}
-
-// compareScalar orders two fetched cells by Go type. Columns are typed per
-// field, so mixed types cannot occur in practice; the fallback keeps the
-// comparison total anyway.
-func compareScalar(a, b any) int {
-	switch av := a.(type) {
-	case string:
-		if bv, ok := b.(string); ok {
-			return strings.Compare(av, bv)
-		}
-	case int64:
-		switch bv := b.(type) {
-		case int64:
-			switch {
-			case av < bv:
-				return -1
-			case av > bv:
-				return 1
-			}
-			return 0
-		case float64:
-			return compareFloat(float64(av), bv)
-		}
-	case float64:
-		switch bv := b.(type) {
-		case float64:
-			return compareFloat(av, bv)
-		case int64:
-			return compareFloat(av, float64(bv))
-		}
-	case bool:
-		if bv, ok := b.(bool); ok {
-			switch {
-			case !av && bv:
-				return -1
-			case av && !bv:
-				return 1
-			}
-			return 0
-		}
-	}
-	return strings.Compare(fmt.Sprintf("%v", a), fmt.Sprintf("%v", b))
-}
-
-func compareFloat(a, b float64) int {
-	switch {
-	case a < b:
-		return -1
-	case a > b:
-		return 1
-	}
-	return 0
 }

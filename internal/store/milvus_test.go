@@ -24,7 +24,7 @@ func TestBuildProjection(t *testing.T) {
 	fields := fixtureFields()
 
 	t.Run("default fetches and returns every field", func(t *testing.T) {
-		p, err := buildProjection(fields, nil, translate.SourceFilter{FetchSource: true}, nil)
+		p, err := buildProjection(fields, nil, translate.SourceFilter{FetchSource: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -38,7 +38,7 @@ func TestBuildProjection(t *testing.T) {
 	})
 
 	t.Run("_source false fetches only the primary key", func(t *testing.T) {
-		p, err := buildProjection(fields, nil, translate.SourceFilter{FetchSource: false}, nil)
+		p, err := buildProjection(fields, nil, translate.SourceFilter{FetchSource: false})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -52,7 +52,7 @@ func TestBuildProjection(t *testing.T) {
 
 	t.Run("includes match exact names and drop unknowns", func(t *testing.T) {
 		src := translate.SourceFilter{FetchSource: true, Includes: []string{"price", "nope"}}
-		p, err := buildProjection(fields, nil, src, nil)
+		p, err := buildProjection(fields, nil, src)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -67,7 +67,7 @@ func TestBuildProjection(t *testing.T) {
 
 	t.Run("prefix includes expand against the schema", func(t *testing.T) {
 		src := translate.SourceFilter{FetchSource: true, Includes: []string{"p.*"}}
-		p, err := buildProjection(fields, nil, src, nil)
+		p, err := buildProjection(fields, nil, src)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,7 +78,7 @@ func TestBuildProjection(t *testing.T) {
 
 	t.Run("excludes remove exact and prefix matches", func(t *testing.T) {
 		src := translate.SourceFilter{FetchSource: true, Excludes: []string{"meta", "price"}}
-		p, err := buildProjection(fields, nil, src, nil)
+		p, err := buildProjection(fields, nil, src)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,24 +87,10 @@ func TestBuildProjection(t *testing.T) {
 		}
 	})
 
-	t.Run("sort fields join fetch but stay out of source", func(t *testing.T) {
-		src := translate.SourceFilter{FetchSource: true, Includes: []string{"name"}}
-		p, err := buildProjection(fields, nil, src, []translate.SortClause{{Field: "price", Desc: true}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := strings.Join(p.fetch, ","); got != "name,price,id" {
-			t.Errorf("fetch = %v, want [name price id]", p.fetch)
-		}
-		if got := strings.Join(p.source, ","); got != "name" {
-			t.Errorf("source = %v, want [name]", p.source)
-		}
-	})
-
 	t.Run("function outputs never join the default projection", func(t *testing.T) {
 		fields := append(fixtureFields(),
 			entity.NewField().WithName("sparse").WithDataType(entity.FieldTypeSparseVector))
-		p, err := buildProjection(fields, []string{"sparse"}, translate.SourceFilter{FetchSource: true}, nil)
+		p, err := buildProjection(fields, []string{"sparse"}, translate.SourceFilter{FetchSource: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,67 +103,87 @@ func TestBuildProjection(t *testing.T) {
 			t.Errorf("source %v and fetch %v should agree here", p.source, p.fetch)
 		}
 	})
+}
 
-	t.Run("sort on a non-scalar field fails fast", func(t *testing.T) {
-		src := translate.SourceFilter{FetchSource: true}
-		if _, err := buildProjection(fields, nil, src, []translate.SortClause{{Field: "meta"}}); err == nil {
-			t.Fatal("expected error sorting on a JSON field")
+func TestBuildOrderBy(t *testing.T) {
+	fields := fixtureFields()
+
+	t.Run("empty sort yields nil specs", func(t *testing.T) {
+		got, err := buildOrderBy(fields, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, err := buildProjection(fields, nil, src, []translate.SortClause{{Field: "ghost"}}); err == nil {
-			t.Fatal("expected error sorting on an unknown field")
+		if got != nil {
+			t.Errorf("specs = %v, want nil", got)
+		}
+	})
+
+	t.Run("renders direction and optional null ordering", func(t *testing.T) {
+		got, err := buildOrderBy(fields, []translate.SortClause{
+			{Field: "price", Desc: true},
+			{Field: "name"},
+			{Field: "id", Desc: true, Nulls: translate.NullsLast},
+			{Field: "price", Nulls: translate.NullsFirst},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "price:desc,name:asc,id:desc:nulls_last,price:asc:nulls_first"
+		if strings.Join(got, ",") != want {
+			t.Errorf("specs = %v, want %s", got, want)
+		}
+	})
+
+	t.Run("rejects non-scalar, unknown, and injected field names", func(t *testing.T) {
+		for _, field := range []string{"meta", "ghost", "price:desc,id"} {
+			if _, err := buildOrderBy(fields, []translate.SortClause{{Field: field}}); err == nil {
+				t.Errorf("expected error sorting on %q", field)
+			}
 		}
 	})
 }
 
-func TestCompareRows(t *testing.T) {
-	sorts := []translate.SortClause{
-		{Field: "price", Desc: true},
-		{Field: "name"},
-	}
-	a := row{"price": 10.0, "name": "a"}
-	b := row{"price": 20.0, "name": "z"}
-	c := row{"price": 10.0, "name": "b"}
-
-	if compareRows(a, b, sorts) <= 0 {
-		t.Errorf("a (price 10) should sort after b (price 20) under desc price")
-	}
-	if compareRows(a, c, sorts) >= 0 {
-		t.Errorf("tie on price should fall through to name asc")
-	}
-
-	t.Run("missing values sort last regardless of direction", func(t *testing.T) {
-		missing := row{"name": "x"}
-		full := row{"price": 1.0, "name": "x"}
-		if compareRows(missing, full, sorts) <= 0 {
-			t.Error("row missing price should sort after one with price")
+func TestBuildQueryOption(t *testing.T) {
+	queryParam := func(t *testing.T, opt milvusclient.QueryOption, key string) (string, bool) {
+		t.Helper()
+		req, err := opt.Request()
+		if err != nil {
+			t.Fatalf("Request(): %v", err)
 		}
-		if compareRows(full, missing, sorts) >= 0 {
-			t.Error("row with price should sort before one missing price")
+		for _, kv := range req.GetQueryParams() {
+			if kv.GetKey() == key {
+				return kv.GetValue(), true
+			}
+		}
+		return "", false
+	}
+
+	t.Run("with sort pushes order_by_fields with offset and limit", func(t *testing.T) {
+		opt := buildQueryOption("items", "price > 10", []string{"name", "id"}, []string{"price:desc:nulls_last", "name:asc"}, 5, 10)
+		req, err := opt.Request()
+		if err != nil {
+			t.Fatalf("Request(): %v", err)
+		}
+		if got, ok := queryParam(t, opt, "order_by_fields"); !ok || got != "price:desc:nulls_last,name:asc" {
+			t.Errorf("order_by_fields = %q (present=%v), want price:desc:nulls_last,name:asc", got, ok)
+		}
+		if got, _ := queryParam(t, opt, "offset"); got != "5" {
+			t.Errorf("offset = %q, want 5", got)
+		}
+		if got, _ := queryParam(t, opt, "limit"); got != "10" {
+			t.Errorf("limit = %q, want 10", got)
+		}
+		if got := strings.Join(req.GetOutputFields(), ","); got != "name,id" {
+			t.Errorf("output_fields = %q, want name,id (sort field need not be fetched)", got)
 		}
 	})
 
-	t.Run("numeric int64 vs float64 compare consistently", func(t *testing.T) {
-		single := []translate.SortClause{{Field: "v"}}
-		if compareRows(row{"v": int64(2)}, row{"v": 1.5}, single) <= 0 {
-			t.Error("int64 2 should sort after float64 1.5")
+	t.Run("without sort omits order_by_fields", func(t *testing.T) {
+		opt := buildQueryOption("items", "", []string{"id"}, nil, 0, 10)
+		if got, ok := queryParam(t, opt, "order_by_fields"); ok {
+			t.Errorf("unexpected order_by_fields = %q", got)
 		}
 	})
-}
-
-func TestWindow(t *testing.T) {
-	rows := []row{{"id": int64(1)}, {"id": int64(2)}, {"id": int64(3)}}
-	if got := window(rows, 0, 0); got != nil {
-		t.Errorf("limit 0 = %v, want nil", got)
-	}
-	if got := window(rows, 5, 2); got != nil {
-		t.Errorf("offset past end = %v, want nil", got)
-	}
-	if got := window(rows, 2, 5); len(got) != 1 || got[0]["id"] != int64(3) {
-		t.Errorf("short tail = %v, want last row", got)
-	}
-	if got := window(rows, 1, 2); len(got) != 2 || got[0]["id"] != int64(2) {
-		t.Errorf("middle window = %v, want rows 2,3", got)
-	}
 }
 
 func TestTranslateFieldType(t *testing.T) {
@@ -220,15 +226,6 @@ func TestHitID(t *testing.T) {
 
 	if _, err := hitID(row{}, pk); err == nil {
 		t.Error("missing pk should error")
-	}
-}
-
-func TestJoinAnd(t *testing.T) {
-	if got := joinAnd("", "x > 1"); got != "x > 1" {
-		t.Errorf("joinAnd with empty filter = %q", got)
-	}
-	if got := joinAnd("a > 1", "b > 2"); got != "(a > 1) and (b > 2)" {
-		t.Errorf("joinAnd = %q", got)
 	}
 }
 
