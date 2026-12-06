@@ -75,6 +75,8 @@ func TestEsserverParity(t *testing.T) {
 		{"size 0 counts matches", milvustest.Collection, `{"query":{"term":{"active":true}},"size":0}`, false, false},
 		{"sort window with from/size", milvustest.Collection,
 			`{"query":{"range":{"price":{"gte":5}}},"sort":[{"price":"asc"}],"from":2,"size":2}`, true, false},
+		{"sort nullable field desc puts missing last", milvustest.Collection,
+			`{"sort":[{"note":"desc"},{"id":"asc"}],"size":5}`, true, false},
 		{"_source projection", milvustest.Collection, `{"query":{"term":{"name":"bravo"}},"_source":["price"]}`, false, true},
 		{"knn cosine order", milvustest.VectorCollection,
 			`{"knn":{"field":"emb","query_vector":[1,0,0,0],"k":5,"num_candidates":100}}`, true, false},

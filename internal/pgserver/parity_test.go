@@ -81,6 +81,8 @@ func TestPgserverParity(t *testing.T) {
 			fmt.Sprintf("SELECT * FROM %s LIMIT 1", milvustest.Collection)},
 		{"where + order + limit",
 			fmt.Sprintf("SELECT name FROM %s WHERE price > 10 AND active = true ORDER BY price DESC LIMIT 2", milvustest.Collection)},
+		{"order by nullable desc puts nulls first",
+			fmt.Sprintf("SELECT id FROM %s ORDER BY note DESC, id ASC LIMIT 5", milvustest.Collection)},
 		{"in and between",
 			fmt.Sprintf("SELECT id FROM %s WHERE name IN ('bravo', 'echo') AND price BETWEEN 15 AND 25 ORDER BY id LIMIT 10", milvustest.Collection)},
 		{"equals null matches nothing",

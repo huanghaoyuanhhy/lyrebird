@@ -20,9 +20,8 @@ type Plan struct {
 	Offset int
 	Limit  int
 
-	// Sort orders the results. Milvus scalar queries have no server-side
-	// ORDER BY today (docs/design.md decision 4), so the store sorts after
-	// fetching; the plan only records the requested order.
+	// Sort orders the results, pushed down to Milvus 3.0's query
+	// order_by_fields. The gateway never pulls rows to sort client-side.
 	Sort []SortClause
 
 	// Source controls which fields are fetched and returned.
@@ -70,10 +69,23 @@ type SearchSpec struct {
 	Metric Metric
 }
 
+// NullsOrder controls where NULL / missing values sort in order_by_fields.
+// The non-empty values match the suffixes Milvus 3.0 accepts verbatim.
+// Empty leaves null ordering to Milvus's default (PostgreSQL convention:
+// ASC → nulls_last, DESC → nulls_first).
+type NullsOrder string
+
+const (
+	NullsDefault NullsOrder = ""
+	NullsFirst   NullsOrder = "nulls_first"
+	NullsLast    NullsOrder = "nulls_last"
+)
+
 // SortClause is one ordering term; Field is an external (client-facing) name.
 type SortClause struct {
 	Field string
 	Desc  bool
+	Nulls NullsOrder
 }
 
 // SourceFilter mirrors the ES _source body parameter.

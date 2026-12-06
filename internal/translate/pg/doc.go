@@ -30,9 +30,9 @@
 //     SQL tests for null, and the translations below are exact, not
 //     approximations
 //   - ORDER BY column [ASC|DESC]; LIMIT and OFFSET in either order, with
-//     PG's ROW/ROWS noise words. LIMIT is required: an uncapped SELECT
-//     would stream the whole collection through the store's client-side
-//     sort path
+//     PG's ROW/ROWS noise words. LIMIT is required: Milvus requires an
+//     explicit limit for bounded/ordered queries and uncapped SELECTs would
+//     try to pull the whole collection
 //   - pgvector distance ordering: ORDER BY vec <->|<=>|<#> '[0.1, …]'
 //     lowers to the plan's vector search (see distanceMetrics) and must
 //     stand alone — it is the whole sort, the ANN top-k. DESC (farthest-

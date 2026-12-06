@@ -310,14 +310,15 @@ func TestTranslate(t *testing.T) {
 		},
 		{
 			name: "sort shorthand, object and options forms",
-			body: `{"sort": ["views", {"status": "desc"}, {"created": {"order": "asc", "missing": "_last"}}]}`,
+			body: `{"sort": ["views", {"status": "desc"}, {"created": {"order": "asc", "missing": "_last"}}, {"note": {"order": "desc", "missing": "_first"}}]}`,
 			want: &translate.Plan{
 				Limit:  10,
 				Source: translate.SourceFilter{FetchSource: true},
 				Sort: []translate.SortClause{
-					{Field: "views"},
-					{Field: "status", Desc: true},
-					{Field: "created"},
+					{Field: "views", Nulls: translate.NullsLast},
+					{Field: "status", Desc: true, Nulls: translate.NullsLast},
+					{Field: "created", Nulls: translate.NullsLast},
+					{Field: "note", Desc: true, Nulls: translate.NullsFirst},
 				},
 			},
 		},
@@ -327,7 +328,7 @@ func TestTranslate(t *testing.T) {
 			want: &translate.Plan{
 				Limit:  10,
 				Source: translate.SourceFilter{FetchSource: true},
-				Sort:   []translate.SortClause{{Field: "views"}},
+				Sort:   []translate.SortClause{{Field: "views", Nulls: translate.NullsLast}},
 			},
 		},
 		{
@@ -336,7 +337,7 @@ func TestTranslate(t *testing.T) {
 			want: &translate.Plan{
 				Limit:  10,
 				Source: translate.SourceFilter{FetchSource: true},
-				Sort:   []translate.SortClause{{Field: "views", Desc: true}},
+				Sort:   []translate.SortClause{{Field: "views", Desc: true, Nulls: translate.NullsLast}},
 			},
 		},
 		{
@@ -345,7 +346,7 @@ func TestTranslate(t *testing.T) {
 			want: &translate.Plan{
 				Limit:  10,
 				Source: translate.SourceFilter{FetchSource: true},
-				Sort:   []translate.SortClause{{Field: "views", Desc: true}},
+				Sort:   []translate.SortClause{{Field: "views", Desc: true, Nulls: translate.NullsLast}},
 			},
 		},
 		{
@@ -701,6 +702,11 @@ func TestTranslateErrors(t *testing.T) {
 		{
 			name:     "sort unknown option",
 			body:     `{"sort": [{"views": {"mode": "avg"}}]}`,
+			wantType: "unsupported_exception",
+		},
+		{
+			name:     "sort custom missing value",
+			body:     `{"sort": [{"views": {"order": "asc", "missing": 0}}]}`,
 			wantType: "unsupported_exception",
 		},
 		{

@@ -1,6 +1,6 @@
 # lyrebird
 
-A Milvus protocol-translation gateway: let PostgreSQL and Elasticsearch clients
+A Milvus 3.0+ protocol-translation gateway: let PostgreSQL and Elasticsearch clients
 query Milvus **without changing a single line of code**.
 
 The lyrebird is nature's best mimic — it reproduces other birds' calls, and even
